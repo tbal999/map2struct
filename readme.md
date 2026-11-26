@@ -91,8 +91,26 @@ you use `FromJSON`, so large IDs don't lose precision. `null` becomes `"NULL"`.
 Arrays nested inside arrays are flattened. If an array mixes objects and plain
 values, the objects become sub-entities and the plain values become the array.
 
-`New` also accepts maps you build yourself containing typed values such as
-`int`, `[]int`, `map[string]string`, `[]map[string]interface{}` and pointers.
+## From any Go value
+
+`FromAny` accepts whatever data you already have:
+
+```go
+root, err := map2struct.FromAny(orders) // []Order, *Order, map[string]any, []byte JSON...
+root.WriteCSV(os.Stdout, "items.id", "items.lines.sku")
+```
+
+- A map or struct becomes the top node.
+- A slice or array becomes `items`, the same as a top-level JSON array.
+- `[]byte` and `json.RawMessage` are decoded as JSON.
+
+Structs anywhere in the value are converted through `encoding/json`, so the
+paths you use are your json tag names. `omitempty`, `json:"-"` and custom
+marshalers such as `time.Time` behave as they do in your JSON output. A lone
+string or number, or a nil value, is an error.
+
+`New` takes a `map[string]any` directly and applies the same conversions to
+the values inside it.
 
 ## Limitations
 

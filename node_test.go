@@ -3,8 +3,10 @@ package map2struct
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"reflect"
 	"testing"
+	"time"
 )
 
 const personJSON = `{
@@ -158,7 +160,7 @@ func TestHandBuiltTypes(t *testing.T) {
 	assertEqual(t, root.Array("ints"), []string{"1", "2"})
 	assertEqual(t, len(root.Get("objs")), 2)
 	assertEqual(t, root.Get("typed")[0].Field("k"), "v")
-	assertEqual(t, root.Field("struct"), "{7}")
+	assertEqual(t, root.Get("struct")[0].Field("A"), "7")
 }
 
 func TestFromJSON(t *testing.T) {
@@ -195,4 +197,114 @@ func TestString(t *testing.T) {
 		"name: root\nfields: [a b]\narrays: [tags]\nsubs: [kids(2)]\n")
 	assertEqual(t, root.Get("kids")[0].String(),
 		"name: kids\nparent: root\nfields: [n]\narrays: []\nsubs: []\n")
+}
+
+type line struct {
+	SKU      string `json:"sku"`
+	Qty      int    `json:"qty"`
+	Note     string `json:"note,omitempty"`
+	internal string
+}
+
+type order struct {
+	ID      uint64            `json:"id"`
+	Placed  time.Time         `json:"placed"`
+	Lines   []line            `json:"lines"`
+	Meta    map[int]string    `json:"meta"`
+	Raw     json.RawMessage   `json:"raw"`
+	From    net.IP            `json:"from"`
+	Labels  map[string]string `json:"labels"`
+	Cancel  *time.Time        `json:"cancelled"`
+	Ignored string            `json:"-"`
+}
+
+func TestFromAny(t *testing.T) {
+	placed := time.Date(2026, 11, 26, 9, 30, 0, 0, time.UTC)
+	o := order{
+		ID:      18446744073709551615,
+		Placed:  placed,
+		Lines:   []line{{SKU: "mug", Qty: 2, internal: "x"}, {SKU: "tea", Qty: 1, Note: "loose"}},
+		Meta:    map[int]string{7: "seven"},
+		Raw:     json.RawMessage(`{"nested": [1, 2]}`),
+		From:    net.ParseIP("10.0.0.1"),
+		Labels:  map[string]string{"channel": "web"},
+		Ignored: "secret",
+	}
+
+	t.Run("struct uses json tags and marshalers", func(t *testing.T) {
+		root, err := FromAny(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEqual(t, root.Field("id"), "18446744073709551615")
+		assertEqual(t, root.Field("placed"), "2026-11-26T09:30:00Z")
+		assertEqual(t, root.Field("from"), "10.0.0.1")
+		assertEqual(t, root.Field("cancelled"), "NULL")
+		_, ok := root.LookupField("Ignored")
+		assertEqual(t, ok, false)
+		assertEqual(t, root.Get("meta")[0].Field("7"), "seven")
+		assertEqual(t, root.Get("raw")[0].Array("nested"), []string{"1", "2"})
+		assertEqual(t, root.Get("labels")[0].Field("channel"), "web")
+		assertEqual(t, root.Get("lines")[0].Fields(), []string{"qty", "sku"}) // omitempty, unexported dropped
+
+		rows, _ := root.Table("id", "lines.sku", "lines.note")
+		assertEqual(t, rows, [][]string{
+			{"18446744073709551615", "mug", ""},
+			{"18446744073709551615", "tea", "loose"},
+		})
+	})
+
+	t.Run("pointer and slice of structs", func(t *testing.T) {
+		root, err := FromAny(&[]order{o, o})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEqual(t, len(root.Get(RootArrayKey)), 2)
+		assertEqual(t, root.Get(RootArrayKey)[1].Field("placed"), "2026-11-26T09:30:00Z")
+	})
+
+	t.Run("structs nested in hand-built maps", func(t *testing.T) {
+		root, err := FromAny(map[string]any{"order": o, "when": placed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEqual(t, root.Field("when"), "2026-11-26T09:30:00Z")
+		assertEqual(t, root.Get("order")[0].Field("from"), "10.0.0.1")
+	})
+
+	t.Run("bytes are JSON", func(t *testing.T) {
+		for _, in := range []any{[]byte(`{"a": 1}`), json.RawMessage(`{"a": 1}`)} {
+			root, err := FromAny(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertEqual(t, root.Field("a"), "1")
+		}
+	})
+
+	t.Run("named byte slice is text", func(t *testing.T) {
+		type blob []byte
+		root, _ := FromAny(map[string]any{"b": blob("hi")})
+		assertEqual(t, root.Field("b"), "hi")
+	})
+
+	t.Run("unmarshalable values fall back to fmt", func(t *testing.T) {
+		root, _ := FromAny(map[string]any{"ch": struct{ C chan int }{}})
+		assertEqual(t, root.Field("ch"), "{<nil>}")
+	})
+
+	for name, in := range map[string]any{
+		"nil":     nil,
+		"string":  "hello",
+		"number":  42,
+		"nil map": map[string]any(nil),
+		"nil ptr": (*order)(nil),
+		"time":    placed,
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			if _, err := FromAny(in); err == nil {
+				t.Errorf("FromAny(%#v): expected error", in)
+			}
+		})
+	}
 }

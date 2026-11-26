@@ -5,6 +5,7 @@ package map2struct
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,42 @@ func New(m map[string]any) *Node {
 // into a new top-level Node. Numbers keep their exact text, so large IDs do
 // not lose precision through float64.
 func FromJSON(data []byte) (*Node, error) {
+	v, err := decodeJSON(data)
+	if err != nil {
+		return nil, err
+	}
+	return FromAny(v)
+}
+
+// FromAny ingests any Go value into a new top-level Node:
+//   - a map with string keys, or a struct, becomes the top node
+//   - a slice or array becomes sub-entities under RootArrayKey
+//   - []byte or json.RawMessage is decoded as JSON, as FromJSON does
+//
+// Pointers are followed. Structs, anywhere in v, are converted through
+// encoding/json, so json tags, omitempty and custom marshalers apply.
+// Anything else (a lone string or number, a nil map) is an error.
+func FromAny(v any) (*Node, error) {
+	switch b := v.(type) {
+	case []byte:
+		return FromJSON(b)
+	case json.RawMessage:
+		return FromJSON(b)
+	}
+
+	switch vv := normalize(v).(type) {
+	case map[string]any:
+		if vv != nil {
+			return New(vv), nil
+		}
+	case []any:
+		return New(map[string]any{RootArrayKey: vv}), nil
+	}
+	return nil, fmt.Errorf("map2struct: top level must be an object, map, struct, array or slice, got %T", v)
+}
+
+// decodeJSON decodes exactly one JSON value, keeping numbers as json.Number.
+func decodeJSON(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
@@ -61,15 +98,7 @@ func FromJSON(data []byte) (*Node, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return nil, errors.New("map2struct: unexpected data after top-level JSON value")
 	}
-
-	switch vv := v.(type) {
-	case map[string]any:
-		return New(vv), nil
-	case []any:
-		return New(map[string]any{RootArrayKey: vv}), nil
-	default:
-		return nil, fmt.Errorf("map2struct: top-level JSON must be an object or array, got %T", v)
-	}
+	return v, nil
 }
 
 // Ingest replaces n's contents with m. On a node with no Root, Name is set
@@ -120,14 +149,17 @@ func (n *Node) addSub(key string, m map[string]any) {
 	n.subs[key] = append(n.subs[key], sub)
 }
 
-// normalize converts containers that encoding/json never produces (typed
-// maps and slices, pointers) into the generic forms Ingest understands, so
-// hand-built input like map[string]int or []map[string]any works.
+// normalize converts values encoding/json never produces (typed maps and
+// slices, pointers, structs) into the generic forms Ingest understands, so
+// hand-built input like map[string]int or []MyStruct works.
 func normalize(v any) any {
 	switch v.(type) {
 	case nil, string, bool, float64, json.Number, []byte,
 		map[string]any, []any:
 		return v
+	case json.Marshaler, encoding.TextMarshaler:
+		// time.Time, net.IP, json.RawMessage, ...: let them render themselves.
+		return viaJSON(v)
 	}
 
 	rv := reflect.ValueOf(v)
@@ -137,9 +169,11 @@ func normalize(v any) any {
 			return nil
 		}
 		return normalize(rv.Elem().Interface())
+	case reflect.Struct:
+		return viaJSON(v)
 	case reflect.Map:
 		if rv.Type().Key().Kind() != reflect.String {
-			return v
+			return viaJSON(v) // int and TextMarshaler keys become strings
 		}
 		if rv.IsNil() {
 			return nil
@@ -153,6 +187,9 @@ func normalize(v any) any {
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return nil
 		}
+		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+			return string(rv.Bytes()) // named byte slices are text, not number lists
+		}
 		s := make([]any, 0, rv.Len())
 		for _, e := range rv.Seq2() {
 			s = append(s, e.Interface())
@@ -160,6 +197,20 @@ func normalize(v any) any {
 		return s
 	}
 	return v
+}
+
+// viaJSON converts v to its generic JSON form. Values encoding/json cannot
+// marshal (channels, funcs, cyclic data) fall back to their fmt form.
+func viaJSON(v any) any {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	out, err := decodeJSON(data)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return out
 }
 
 // scalar renders a non-container value as a string. JSON null becomes "NULL".
