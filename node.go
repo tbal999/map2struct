@@ -1,4 +1,4 @@
-// Package map2struct turns loosely-typed decoded data (map[string]interface{},
+// Package map2struct turns loosely-typed decoded data (map[string]any,
 // typically from encoding/json) into a navigable tree of Nodes, and flattens
 // that tree into CSV-style rows without a Go struct for every shape of input.
 package map2struct
@@ -9,8 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,7 +41,7 @@ type Node struct {
 }
 
 // New ingests m into a new top-level Node.
-func New(m map[string]interface{}) *Node {
+func New(m map[string]any) *Node {
 	n := &Node{}
 	n.Ingest(m)
 	return n
@@ -53,7 +54,7 @@ func FromJSON(data []byte) (*Node, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
-	var v interface{}
+	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, fmt.Errorf("map2struct: %w", err)
 	}
@@ -62,10 +63,10 @@ func FromJSON(data []byte) (*Node, error) {
 	}
 
 	switch vv := v.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		return New(vv), nil
-	case []interface{}:
-		return New(map[string]interface{}{RootArrayKey: vv}), nil
+	case []any:
+		return New(map[string]any{RootArrayKey: vv}), nil
 	default:
 		return nil, fmt.Errorf("map2struct: top-level JSON must be an object or array, got %T", v)
 	}
@@ -73,7 +74,7 @@ func FromJSON(data []byte) (*Node, error) {
 
 // Ingest replaces n's contents with m. On a node with no Root, Name is set
 // to "root".
-func (n *Node) Ingest(m map[string]interface{}) {
+func (n *Node) Ingest(m map[string]any) {
 	n.fields = make(map[string]string)
 	n.arrays = make(map[string][]string)
 	n.subs = make(map[string][]*Node)
@@ -83,9 +84,9 @@ func (n *Node) Ingest(m map[string]interface{}) {
 
 	for key, v := range m {
 		switch vv := normalize(v).(type) {
-		case map[string]interface{}:
+		case map[string]any:
 			n.addSub(key, vv)
-		case []interface{}:
+		case []any:
 			values := n.ingestSlice(key, vv, []string{})
 			// An array made only of objects lives in subs alone.
 			if len(values) > 0 || len(n.subs[key]) == 0 {
@@ -99,12 +100,12 @@ func (n *Node) Ingest(m map[string]interface{}) {
 
 // ingestSlice adds the objects in s as sub-entities under key and returns
 // values with the scalars in s appended. Nested arrays are flattened.
-func (n *Node) ingestSlice(key string, s []interface{}, values []string) []string {
+func (n *Node) ingestSlice(key string, s []any, values []string) []string {
 	for _, v := range s {
 		switch vv := normalize(v).(type) {
-		case map[string]interface{}:
+		case map[string]any:
 			n.addSub(key, vv)
-		case []interface{}:
+		case []any:
 			values = n.ingestSlice(key, vv, values)
 		default:
 			values = append(values, scalar(vv))
@@ -113,7 +114,7 @@ func (n *Node) ingestSlice(key string, s []interface{}, values []string) []strin
 	return values
 }
 
-func (n *Node) addSub(key string, m map[string]interface{}) {
+func (n *Node) addSub(key string, m map[string]any) {
 	sub := &Node{Name: key, Index: len(n.subs[key]), Root: n}
 	sub.Ingest(m)
 	n.subs[key] = append(n.subs[key], sub)
@@ -121,17 +122,17 @@ func (n *Node) addSub(key string, m map[string]interface{}) {
 
 // normalize converts containers that encoding/json never produces (typed
 // maps and slices, pointers) into the generic forms Ingest understands, so
-// hand-built input like map[string]int or []map[string]interface{} works.
-func normalize(v interface{}) interface{} {
+// hand-built input like map[string]int or []map[string]any works.
+func normalize(v any) any {
 	switch v.(type) {
 	case nil, string, bool, float64, json.Number, []byte,
-		map[string]interface{}, []interface{}:
+		map[string]any, []any:
 		return v
 	}
 
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Ptr, reflect.Interface:
+	case reflect.Pointer, reflect.Interface:
 		if rv.IsNil() {
 			return nil
 		}
@@ -143,19 +144,18 @@ func normalize(v interface{}) interface{} {
 		if rv.IsNil() {
 			return nil
 		}
-		m := make(map[string]interface{}, rv.Len())
-		iter := rv.MapRange()
-		for iter.Next() {
-			m[iter.Key().String()] = iter.Value().Interface()
+		m := make(map[string]any, rv.Len())
+		for k, e := range rv.Seq2() {
+			m[k.String()] = e.Interface()
 		}
 		return m
 	case reflect.Slice, reflect.Array:
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return nil
 		}
-		s := make([]interface{}, rv.Len())
-		for i := range s {
-			s[i] = rv.Index(i).Interface()
+		s := make([]any, 0, rv.Len())
+		for _, e := range rv.Seq2() {
+			s = append(s, e.Interface())
 		}
 		return s
 	}
@@ -163,7 +163,7 @@ func normalize(v interface{}) interface{} {
 }
 
 // scalar renders a non-container value as a string. JSON null becomes "NULL".
-func scalar(v interface{}) string {
+func scalar(v any) string {
 	switch vv := v.(type) {
 	case nil:
 		return "NULL"
@@ -207,13 +207,13 @@ func (n *Node) Get(name string) []*Node {
 }
 
 // Fields returns the names of n's scalar fields, sorted.
-func (n *Node) Fields() []string { return sortedKeys(n.fields) }
+func (n *Node) Fields() []string { return slices.Sorted(maps.Keys(n.fields)) }
 
 // Arrays returns the names of n's scalar arrays, sorted.
-func (n *Node) Arrays() []string { return sortedKeys(n.arrays) }
+func (n *Node) Arrays() []string { return slices.Sorted(maps.Keys(n.arrays)) }
 
 // Subs returns the names of n's sub-entities, sorted.
-func (n *Node) Subs() []string { return sortedKeys(n.subs) }
+func (n *Node) Subs() []string { return slices.Sorted(maps.Keys(n.subs)) }
 
 // String summarises n's own keys (not its descendants; see Paths for those).
 func (n *Node) String() string {
@@ -235,13 +235,4 @@ func (n *Node) String() string {
 // Print writes String() to stdout.
 func (n *Node) Print() {
 	fmt.Print(n.String())
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

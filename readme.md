@@ -8,6 +8,8 @@ and map2struct works out the rows.
 go get github.com/tbal999/map2struct
 ```
 
+Requires Go 1.25 or later.
+
 ## Quick start
 
 ```go
@@ -56,7 +58,10 @@ path passes through is expanded into rows:
 - **Missing data gives blanks, not lost rows.** A missing field, a missing
   object or an empty array leaves blank cells, like a left join.
 
-Use `Table(paths...)` to get the rows as `[][]string` instead of CSV.
+To get rows without CSV, use `Rows(paths...)`, which returns an `iter.Seq[[]string]`
+you can stream with `for row := range rows`, or `Table(paths...)`, which
+collects them into a `[][]string`. `WriteCSV` streams too, so a large cross
+product is never held in memory all at once.
 
 ## Walking the tree yourself
 

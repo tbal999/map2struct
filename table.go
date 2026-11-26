@@ -4,10 +4,15 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"iter"
+	"maps"
+	"slices"
 	"strings"
 )
 
-// Table flattens the tree under n into rows, with one column per path.
+// Rows flattens the tree under n into rows, with one column per path,
+// yielding them one at a time so large results can be streamed rather than
+// held in memory. Each yielded row is a fresh slice the caller may keep.
 //
 // A path is a dot-separated route from n to a field or array, such as "name",
 // "friends.name" or "orders.lines.sku". Every sub-entity and array a path
@@ -23,28 +28,31 @@ import (
 //     rather than dropping the row, like a left join.
 //
 // A path whose last part names a sub-entity rather than a field or array
-// gives blank cells. Keys containing "." cannot be addressed.
-func (n *Node) Table(paths ...string) ([][]string, error) {
+// gives blank cells. Keys containing "." cannot be addressed. The only error
+// is a malformed path list; missing data never errors.
+func (n *Node) Rows(paths ...string) (iter.Seq[[]string], error) {
 	p, err := buildPlan(paths)
 	if err != nil {
 		return nil, err
 	}
-
-	frags := p.expand(n)
-	rows := make([][]string, len(frags))
-	for i, f := range frags {
+	return func(yield func([]string) bool) {
 		row := make([]string, len(paths))
-		for col, v := range f {
-			row[col] = v
-		}
-		rows[i] = row
-	}
-	return rows, nil
+		p.walk(n, row, 0, func() bool { return yield(slices.Clone(row)) })
+	}, nil
 }
 
-// WriteCSV writes a header row of paths, then n.Table(paths...), as CSV.
+// Table is Rows collected into a slice.
+func (n *Node) Table(paths ...string) ([][]string, error) {
+	rows, err := n.Rows(paths...)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Collect(rows), nil
+}
+
+// WriteCSV writes a header row of paths, then n.Rows(paths...), as CSV.
 func (n *Node) WriteCSV(w io.Writer, paths ...string) error {
-	rows, err := n.Table(paths...)
+	rows, err := n.Rows(paths...)
 	if err != nil {
 		return err
 	}
@@ -52,16 +60,22 @@ func (n *Node) WriteCSV(w io.Writer, paths ...string) error {
 	if err := cw.Write(paths); err != nil {
 		return err
 	}
-	return cw.WriteAll(rows)
+	for row := range rows {
+		if err := cw.Write(row); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	return cw.Error()
 }
 
 // Paths lists every field and array path reachable from n, in the form
-// Table accepts, sorted. Sub-entities sharing a name are merged, so a key
+// Rows accepts, sorted. Sub-entities sharing a name are merged, so a key
 // present on only some of them is still listed.
 func (n *Node) Paths() []string {
 	seen := map[string]bool{}
 	n.collectPaths("", seen)
-	return sortedKeys(seen)
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func (n *Node) collectPaths(prefix string, seen map[string]bool) {
@@ -83,6 +97,7 @@ func (n *Node) collectPaths(prefix string, seen map[string]bool) {
 type plan struct {
 	items  []*planItem
 	byName map[string]*planItem
+	cols   []int // every column at or below this level, for blanking
 }
 
 type planItem struct {
@@ -98,14 +113,13 @@ func buildPlan(paths []string) (*plan, error) {
 	root := newPlan()
 	for col, path := range paths {
 		segs := strings.Split(path, ".")
-		for _, s := range segs {
-			if s == "" {
-				return nil, fmt.Errorf("map2struct: invalid path %q", path)
-			}
+		if slices.Contains(segs, "") {
+			return nil, fmt.Errorf("map2struct: invalid path %q", path)
 		}
 		cur := root
 		for _, s := range segs[:len(segs)-1] {
 			cur = cur.item(s, "sub").child
+			cur.cols = append(cur.cols, col)
 		}
 		leaf := cur.item(segs[len(segs)-1], "leaf")
 		leaf.cols = append(leaf.cols, col)
@@ -133,32 +147,47 @@ func (p *plan) item(name, kind string) *planItem {
 	return it
 }
 
-// frag is part of a row: column index -> value.
-type frag map[int]string
+var blank = []string{""}
 
-func (p *plan) expand(n *Node) []frag {
-	sets := make([][]frag, 0, len(p.items))
-	for _, it := range p.items {
-		var set []frag
-		if it.child != nil {
-			for _, sub := range n.subs[it.name] {
-				set = append(set, it.child.expand(sub)...)
-			}
-		} else {
-			for _, v := range n.leafValues(it.name) {
-				f := make(frag, len(it.cols))
-				for _, c := range it.cols {
-					f[c] = v
-				}
-				set = append(set, f)
-			}
-		}
-		if len(set) == 0 {
-			set = []frag{{}}
-		}
-		sets = append(sets, set)
+// walk fills row with each combination of values for p.items[i:] on n, in
+// order, calling next once per complete combination. It returns false as
+// soon as next does, so a consumer can stop early.
+func (p *plan) walk(n *Node, row []string, i int, next func() bool) bool {
+	if i == len(p.items) {
+		return next()
 	}
-	return product(sets)
+	it := p.items[i]
+	rest := func() bool { return p.walk(n, row, i+1, next) }
+
+	if it.child == nil {
+		values := n.leafValues(it.name)
+		if len(values) == 0 {
+			values = blank
+		}
+		for _, v := range values {
+			for _, c := range it.cols {
+				row[c] = v
+			}
+			if !rest() {
+				return false
+			}
+		}
+		return true
+	}
+
+	subs := n.subs[it.name]
+	if len(subs) == 0 {
+		for _, c := range it.child.cols {
+			row[c] = ""
+		}
+		return rest()
+	}
+	for _, sub := range subs {
+		if !it.child.walk(sub, row, 0, rest) {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *Node) leafValues(name string) []string {
@@ -166,27 +195,4 @@ func (n *Node) leafValues(name string) []string {
 		return []string{v}
 	}
 	return n.arrays[name]
-}
-
-// product combines one frag from each set in every way, earliest set
-// varying slowest.
-func product(sets [][]frag) []frag {
-	acc := []frag{{}}
-	for _, set := range sets {
-		next := make([]frag, 0, len(acc)*len(set))
-		for _, a := range acc {
-			for _, b := range set {
-				f := make(frag, len(a)+len(b))
-				for k, v := range a {
-					f[k] = v
-				}
-				for k, v := range b {
-					f[k] = v
-				}
-				next = append(next, f)
-			}
-		}
-		acc = next
-	}
-	return acc
 }

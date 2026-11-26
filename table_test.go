@@ -1,6 +1,9 @@
 package map2struct
 
 import (
+	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -112,4 +115,56 @@ Susie Noble,"$1,241.70",Imogene Kemp
 func TestPaths(t *testing.T) {
 	root := mustJSON(t, `{"id": 1, "tags": [], "kids": [{"a": 1}, {"b": 2, "deep": {"c": 3}}]}`)
 	assertEqual(t, root.Paths(), []string{"id", "kids.a", "kids.b", "kids.deep.c", "tags"})
+}
+
+func TestRowsStreamsAndStopsEarly(t *testing.T) {
+	root := mustJSON(t, personJSON)
+
+	rows, err := root.Rows("friends.name", "tags")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got [][]string
+	for row := range rows {
+		got = append(got, row)
+		if len(got) == 2 {
+			break
+		}
+	}
+	assertEqual(t, got, [][]string{
+		{"Diane Martinez", "consequat"},
+		{"Diane Martinez", "magna"},
+	})
+
+	// Yielded rows are independent copies, and the sequence can be re-run.
+	got[0][0] = "changed"
+	first := slices.Collect(rows)[0]
+	assertEqual(t, first, []string{"Diane Martinez", "consequat"})
+}
+
+func TestRowsBlanksMissingBranchAfterFilledOne(t *testing.T) {
+	// The second order has no customer; its cells must not inherit Ann.
+	root := mustJSON(t, `[{"id": 1, "customer": {"name": "Ann"}}, {"id": 2}]`)
+	rows, _ := root.Table("items.id", "items.customer.name")
+	assertEqual(t, rows, [][]string{{"1", "Ann"}, {"2", ""}})
+}
+
+func BenchmarkWriteCSV(b *testing.B) {
+	orders := make([]any, 1000)
+	for i := range orders {
+		lines := make([]any, 10)
+		for j := range lines {
+			lines[j] = map[string]any{"sku": fmt.Sprintf("sku-%d", j), "qty": j}
+		}
+		orders[i] = map[string]any{"id": i, "customer": map[string]any{"name": "x"}, "lines": lines}
+	}
+	root := New(map[string]any{"orders": orders})
+
+	for b.Loop() {
+		if err := root.WriteCSV(io.Discard,
+			"orders.id", "orders.customer.name", "orders.lines.sku", "orders.lines.qty"); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

@@ -34,7 +34,7 @@ func mustJSON(t *testing.T, s string) *Node {
 	return n
 }
 
-func assertEqual(t *testing.T, got, want interface{}) {
+func assertEqual(t *testing.T, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got  %#v\nwant %#v", got, want)
@@ -76,7 +76,7 @@ func TestIngestFixture(t *testing.T) {
 
 // The original hand-rolled loop style still works.
 func TestManualLoops(t *testing.T) {
-	m := map[string]interface{}{}
+	m := map[string]any{}
 	if err := json.Unmarshal([]byte(personJSON), &m); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestArrayShapes(t *testing.T) {
 
 func TestHandBuiltTypes(t *testing.T) {
 	s := "pointed"
-	root := New(map[string]interface{}{
+	root := New(map[string]any{
 		"int":    42,
 		"int64":  int64(9007199254740993),
 		"f32":    float32(1.5),
@@ -144,7 +144,7 @@ func TestHandBuiltTypes(t *testing.T) {
 		"nilPtr": (*string)(nil),
 		"bytes":  []byte("raw"),
 		"ints":   []int{1, 2},
-		"objs":   []map[string]interface{}{{"a": 1}, {"a": 2}},
+		"objs":   []map[string]any{{"a": 1}, {"a": 2}},
 		"typed":  map[string]string{"k": "v"},
 		"struct": struct{ A int }{7},
 	})
