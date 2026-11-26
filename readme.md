@@ -1,126 +1,96 @@
-# generic mapStringInterface tool for extracting of data for CSV output
+# map2struct
 
-
-```
-TL;DR
-
-use this A LITTLE BIT like the pandas library 
-but for map[string]interface{} to perform basic data extraction
-```
-
-here is some EXAMPLE code:
+Turn any decoded JSON (or `map[string]interface{}`) into CSV rows without
+writing a Go struct for it. You name the columns you want as dotted paths,
+and map2struct works out the rows.
 
 ```
-package main
-
-import (
-	"encoding/json"
-	"log"
-)
-
-var randomRubbishJSON = `{
-	"_id": "617c120ab7a3fa5dd968346d",
-	"index": 0,
-	"guid": "f3a4d826-30d6-4811-ba08-cda75b221f2b",
-	"isActive": true,
-	"balance": "$1,241.70",
-	"picture": "http://placehold.it/32x32",
-	"age": 37,
-	"eyeColor": "brown",
-	"name": "Susie Noble",
-	"gender": "female",
-	"company": "ZILLA",
-	"email": "susienoble@zilla.com",
-	"phone": "+1 (925) 507-2761",
-	"address": "266 Legion Street, Cressey, Illinois, 8982",
-	"about": "Aliquip ut veniam mollit duis non minim ad amet est ex id fugiat consequat. Amet labore nulla esse adipisicing velit fugiat aute fugiat in Lorem aliquip et exercitation. Proident laborum aliqua laborum esse Lorem minim. Velit do aute cillum laborum sit excepteur minim fugiat cillum laborum ex enim. Consequat minim nisi adipisicing eu deserunt esse id id anim esse consequat sunt cillum deserunt. Sit commodo aute adipisicing irure nulla in aliquip pariatur eiusmod consectetur velit. Ea anim nulla cillum eu fugiat.\r\n",
-	"registered": "2017-08-29T12:01:21 -01:00",
-	"latitude": -39.228822,
-	"longitude": 136.128045,
-	"tags": [
-	  "consequat",
-	  "magna",
-	  "exercitation",
-	  "eu",
-	  "minim",
-	  "duis",
-	  "qui"
-	],
-	"friends": [
-	  {
-		"id": 0,
-		"name": "Diane Martinez"
-	  },
-	  {
-		"id": 1,
-		"name": "Keller Schneider"
-	  },
-	  {
-		"id": 2,
-		"name": "Imogene Kemp"
-	  }
-	],
-	"greeting": "Hello, Susie Noble! You have 7 unread messages.",
-	"favoriteFruit": "strawberry"
-  }`
+go get github.com/tbal999/map2struct
 ```
 
-```
-func main() {
-	exampleInput := make(map[string]interface{})
-	err := json.Unmarshal([]byte(randomRubbishJSON), &exampleInput)
-	if err != nil {
-		log.Println(err)
-		return
-	}
-	d := Decoder{}
-	d.Decode(exampleInput)
-	d.Print()
-}
-```
+## Quick start
 
-## what is output of d.Print() ?
-```
-Name: root
-Root: 
-field: [phone greeting latitude _id balance email longitude favoriteFruit age about registered name gender company guid isActive picture index eyeColor address]
-array: [tags]
-sub: [friends]
-```
+```go
+data := []byte(`[
+	{"id": "A-1", "customer": {"name": "Ann"},
+	 "lines": [{"sku": "mug", "qty": 2}, {"sku": "tea", "qty": 1}]},
+	{"id": "A-2", "customer": {"name": "Bob"},
+	 "lines": [{"sku": "pot", "qty": 1}]}
+]`)
 
-## so now let's do something useful:
-```
-func main() {
-	exampleInput := make(map[string]interface{})
-	err := json.Unmarshal([]byte(randomRubbishJSON), &exampleInput)
-	if err != nil {
-		log.Println(err)
-		return
-	}
-	root := Decoder{}
-	root.Ingest(exampleInput)
-	friends := root.Get("friends")
-	for i := range friends {
-		fmt.Printf("%s,%s,%s,%s\n", root.Field("name"), friends[i].Name, friends[i].Field("id"), friends[i].Field("name"))
-	}
+root, err := map2struct.FromJSON(data)
+if err != nil {
+	log.Fatal(err)
 }
 
-output:
-Susie Noble,friends,0,Diane Martinez
-Susie Noble,friends,1,Keller Schneider
-Susie Noble,friends,2,Imogene Kemp
+fmt.Println(root.Paths()) // which columns are available?
+
+root.WriteCSV(os.Stdout,
+	"items.id", "items.customer.name", "items.lines.sku", "items.lines.qty")
 ```
 
-## with this decoder you can basically create any CSV dataset you want with the right instructions,
 ```
-todo:
-handle more types
-more test
-linting & general refactoring
-
-CREATE A FRONT-END WEBAPP that leverages the fact 
-that you don't need to curate structs for everything
+[items.customer.name items.id items.lines.qty items.lines.sku]
+items.id,items.customer.name,items.lines.sku,items.lines.qty
+A-1,Ann,mug,2
+A-1,Ann,tea,1
+A-2,Bob,pot,1
 ```
-Have fun!
 
-- Tom
+A top-level JSON array is read as if it were `{"items": [...]}`, so its
+elements are reached through `items.`.
+
+## How rows are built
+
+A path such as `items.lines.sku` goes from the node you call it on, through
+sub-entities, to a field or an array. Every array of objects or values that a
+path passes through is expanded into rows:
+
+- **Columns that share a prefix stay together.** `items.lines.sku` and
+  `items.lines.qty` always come from the same line, and that line's order
+  supplies `items.id`.
+- **Unrelated branches are crossed.** If you ask for `friends.name` and `tags`,
+  you get one row per friend per tag. On wide data the row count grows fast.
+- **Earlier columns vary slowest.** Rows come out as if they were nested loops
+  in column order.
+- **Missing data gives blanks, not lost rows.** A missing field, a missing
+  object or an empty array leaves blank cells, like a left join.
+
+Use `Table(paths...)` to get the rows as `[][]string` instead of CSV.
+
+## Walking the tree yourself
+
+Each JSON object becomes a `*Node`. Its keys are sorted into three groups:
+
+| JSON value                         | stored as  | read with                |
+|------------------------------------|------------|--------------------------|
+| string, number, bool, null         | field      | `Field`, `LookupField`   |
+| array of scalars                   | array      | `Array`                  |
+| object, or each object in an array | sub-entity | `Get` → `[]*Node`        |
+
+```go
+root := map2struct.New(m) // or FromJSON(data)
+
+root.Field("name")          // "Susie Noble"   ("" if missing)
+root.Array("tags")          // []string{...}   (nil if missing)
+for _, f := range root.Get("friends") {
+	fmt.Println(f.Index, f.Field("name"))
+}
+
+root.Fields(); root.Arrays(); root.Subs() // sorted key names
+root.Print()                              // summary of this node's keys
+```
+
+Every value is stored as a string. Numbers keep their exact JSON text when
+you use `FromJSON`, so large IDs don't lose precision. `null` becomes `"NULL"`.
+Arrays nested inside arrays are flattened. If an array mixes objects and plain
+values, the objects become sub-entities and the plain values become the array.
+
+`New` also accepts maps you build yourself containing typed values such as
+`int`, `[]int`, `map[string]string`, `[]map[string]interface{}` and pointers.
+
+## Limitations
+
+- Keys that contain `.` can't be addressed by a path.
+- A path that ends at a sub-entity, such as `friends` instead of
+  `friends.name`, gives blank cells.

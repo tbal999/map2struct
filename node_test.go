@@ -3,108 +3,196 @@ package map2struct
 import (
 	"encoding/json"
 	"fmt"
-	"log"
-	"testing"
-
 	"reflect"
+	"testing"
 )
 
-var randomRubbishJSON = `{
+const personJSON = `{
 	"_id": "617c120ab7a3fa5dd968346d",
 	"index": 0,
-	"guid": "f3a4d826-30d6-4811-ba08-cda75b221f2b",
 	"isActive": true,
 	"balance": "$1,241.70",
-	"picture": "http://placehold.it/32x32",
 	"age": 37,
-	"eyeColor": "brown",
 	"name": "Susie Noble",
-	"gender": "female",
-	"company": "ZILLA",
-	"email": "susienoble@zilla.com",
-	"phone": "+1 (925) 507-2761",
-	"address": "266 Legion Street, Cressey, Illinois, 8982",
-	"about": "Aliquip ut veniam mollit duis non minim ad amet est ex id fugiat consequat. Amet labore nulla esse adipisicing velit fugiat aute fugiat in Lorem aliquip et exercitation. Proident laborum aliqua laborum esse Lorem minim. Velit do aute cillum laborum sit excepteur minim fugiat cillum laborum ex enim. Consequat minim nisi adipisicing eu deserunt esse id id anim esse consequat sunt cillum deserunt. Sit commodo aute adipisicing irure nulla in aliquip pariatur eiusmod consectetur velit. Ea anim nulla cillum eu fugiat.\r\n",
-	"registered": "2017-08-29T12:01:21 -01:00",
 	"latitude": -39.228822,
-	"longitude": 136.128045,
-	"tags": [
-	  "consequat",
-	  "magna",
-	  "exercitation",
-	  "eu",
-	  "minim",
-	  "duis",
-	  "qui"
-	],
+	"spouse": null,
+	"address": {"street": "266 Legion Street", "city": "Cressey"},
+	"tags": ["consequat", "magna", "exercitation"],
 	"friends": [
-	  {
-		"id": 0,
-		"name": "Diane Martinez"
-	  },
-	  {
-		"id": 1,
-		"name": "Keller Schneider"
-	  },
-	  {
-		"id": 2,
-		"name": "Imogene Kemp"
-	  }
-	],
-	"greeting": "Hello, Susie Noble! You have 7 unread messages.",
-	"favoriteFruit": "strawberry"
-  }`
+		{"id": 0, "name": "Diane Martinez"},
+		{"id": 1, "name": "Keller Schneider"},
+		{"id": 2, "name": "Imogene Kemp"}
+	]
+}`
 
-func TestDecode(T *testing.T) {
-	testOutput := []string{
-		"Susie Noble,friends,0,Diane Martinez,consequat",
-		"Susie Noble,friends,1,Keller Schneider,consequat",
-		"Susie Noble,friends,2,Imogene Kemp,consequat",
-		"Susie Noble,friends,0,Diane Martinez,magna",
-		"Susie Noble,friends,1,Keller Schneider,magna",
-		"Susie Noble,friends,2,Imogene Kemp,magna",
-		"Susie Noble,friends,0,Diane Martinez,exercitation",
-		"Susie Noble,friends,1,Keller Schneider,exercitation",
-		"Susie Noble,friends,2,Imogene Kemp,exercitation",
-		"Susie Noble,friends,0,Diane Martinez,eu",
-		"Susie Noble,friends,1,Keller Schneider,eu",
-		"Susie Noble,friends,2,Imogene Kemp,eu",
-		"Susie Noble,friends,0,Diane Martinez,minim",
-		"Susie Noble,friends,1,Keller Schneider,minim",
-		"Susie Noble,friends,2,Imogene Kemp,minim",
-		"Susie Noble,friends,0,Diane Martinez,duis",
-		"Susie Noble,friends,1,Keller Schneider,duis",
-		"Susie Noble,friends,2,Imogene Kemp,duis",
-		"Susie Noble,friends,0,Diane Martinez,qui",
-		"Susie Noble,friends,1,Keller Schneider,qui",
-		"Susie Noble,friends,2,Imogene Kemp,qui",
-	}
-	exampleInput := make(map[string]interface{}) // using JSON as an example dataset - we really want map[string]interface{}
-	err := json.Unmarshal([]byte(randomRubbishJSON), &exampleInput)
+func mustJSON(t *testing.T, s string) *Node {
+	t.Helper()
+	n, err := FromJSON([]byte(s))
 	if err != nil {
-		log.Println(err)
-		T.Fail()
+		t.Fatal(err)
 	}
-	root := Node{}
-	root.Ingest(exampleInput)
-	friends := root.Get("friends") // get a list of the friends structs
-	tags := root.Array("tags")     // grab the tags array
-	actualOutput := []string{}
-	for tagindex := range tags {
-		for friendindex := range friends {
-			out := fmt.Sprintf("%s,%s,%s,%s,%s", root.Field("name"),
-				friends[friendindex].Name, friends[friendindex].Field("id"),
-				friends[friendindex].Field("name"), tags[tagindex])
-			actualOutput = append(actualOutput, out)
+	return n
+}
+
+func assertEqual(t *testing.T, got, want interface{}) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %#v\nwant %#v", got, want)
+	}
+}
+
+func TestIngestFixture(t *testing.T) {
+	root := mustJSON(t, personJSON)
+
+	assertEqual(t, root.Name, "root")
+	assertEqual(t, root.Root, (*Node)(nil))
+	assertEqual(t, root.Fields(), []string{"_id", "age", "balance", "index", "isActive", "latitude", "name", "spouse"})
+	assertEqual(t, root.Arrays(), []string{"tags"})
+	assertEqual(t, root.Subs(), []string{"address", "friends"})
+
+	assertEqual(t, root.Field("age"), "37")
+	assertEqual(t, root.Field("isActive"), "true")
+	assertEqual(t, root.Field("latitude"), "-39.228822")
+	assertEqual(t, root.Field("spouse"), "NULL")
+	assertEqual(t, root.Array("tags"), []string{"consequat", "magna", "exercitation"})
+
+	addr := root.Get("address")
+	if len(addr) != 1 {
+		t.Fatalf("address: got %d nodes, want 1", len(addr))
+	}
+	assertEqual(t, addr[0].Field("city"), "Cressey")
+
+	friends := root.Get("friends")
+	if len(friends) != 3 {
+		t.Fatalf("friends: got %d nodes, want 3", len(friends))
+	}
+	for i, f := range friends {
+		assertEqual(t, f.Name, "friends")
+		assertEqual(t, f.Index, i)
+		assertEqual(t, f.Root, root)
+	}
+	assertEqual(t, friends[2].Field("name"), "Imogene Kemp")
+}
+
+// The original hand-rolled loop style still works.
+func TestManualLoops(t *testing.T) {
+	m := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(personJSON), &m); err != nil {
+		t.Fatal(err)
+	}
+	root := New(m)
+
+	var got []string
+	for _, tag := range root.Array("tags")[:2] {
+		for _, f := range root.Get("friends")[:2] {
+			got = append(got, fmt.Sprintf("%s,%s,%s,%s",
+				root.Field("name"), f.Field("id"), f.Field("name"), tag))
 		}
 	}
+	assertEqual(t, got, []string{
+		"Susie Noble,0,Diane Martinez,consequat",
+		"Susie Noble,1,Keller Schneider,consequat",
+		"Susie Noble,0,Diane Martinez,magna",
+		"Susie Noble,1,Keller Schneider,magna",
+	})
+}
 
-	for _, v := range actualOutput {
-		log.Println(v)
+func TestMissingKeys(t *testing.T) {
+	root := mustJSON(t, personJSON)
+
+	assertEqual(t, root.Field("nope"), "")
+	_, ok := root.LookupField("nope")
+	assertEqual(t, ok, false)
+	v, ok := root.LookupField("name")
+	assertEqual(t, v, "Susie Noble")
+	assertEqual(t, ok, true)
+	assertEqual(t, root.Get("nope"), []*Node(nil))
+	assertEqual(t, root.Array("nope"), []string(nil))
+}
+
+func TestArrayShapes(t *testing.T) {
+	root := mustJSON(t, `{
+		"nested":    [[1, 2], [3, [4]]],
+		"nestedObj": [[{"a": 1}], [{"a": 2}]],
+		"mixed":     [1, {"a": "x"}, "s", null, false],
+		"objs":      [{"a": 1}],
+		"empty":     []
+	}`)
+
+	assertEqual(t, root.Array("nested"), []string{"1", "2", "3", "4"})
+
+	nestedObj := root.Get("nestedObj")
+	assertEqual(t, len(nestedObj), 2)
+	assertEqual(t, nestedObj[1].Field("a"), "2")
+	assertEqual(t, nestedObj[1].Index, 1)
+
+	assertEqual(t, root.Array("mixed"), []string{"1", "s", "NULL", "false"})
+	assertEqual(t, len(root.Get("mixed")), 1)
+
+	// Arrays of only objects are sub-entities, not arrays; [] stays an array.
+	assertEqual(t, root.Arrays(), []string{"empty", "mixed", "nested"})
+	assertEqual(t, root.Array("empty"), []string{})
+}
+
+func TestHandBuiltTypes(t *testing.T) {
+	s := "pointed"
+	root := New(map[string]interface{}{
+		"int":    42,
+		"int64":  int64(9007199254740993),
+		"f32":    float32(1.5),
+		"ptr":    &s,
+		"nilPtr": (*string)(nil),
+		"bytes":  []byte("raw"),
+		"ints":   []int{1, 2},
+		"objs":   []map[string]interface{}{{"a": 1}, {"a": 2}},
+		"typed":  map[string]string{"k": "v"},
+		"struct": struct{ A int }{7},
+	})
+
+	assertEqual(t, root.Field("int"), "42")
+	assertEqual(t, root.Field("int64"), "9007199254740993")
+	assertEqual(t, root.Field("f32"), "1.5")
+	assertEqual(t, root.Field("ptr"), "pointed")
+	assertEqual(t, root.Field("nilPtr"), "NULL")
+	assertEqual(t, root.Field("bytes"), "raw")
+	assertEqual(t, root.Array("ints"), []string{"1", "2"})
+	assertEqual(t, len(root.Get("objs")), 2)
+	assertEqual(t, root.Get("typed")[0].Field("k"), "v")
+	assertEqual(t, root.Field("struct"), "{7}")
+}
+
+func TestFromJSON(t *testing.T) {
+	t.Run("exact numbers", func(t *testing.T) {
+		root := mustJSON(t, `{"id": 12345678901234567890, "f": 1.10}`)
+		assertEqual(t, root.Field("id"), "12345678901234567890")
+		assertEqual(t, root.Field("f"), "1.10")
+	})
+
+	t.Run("top-level array", func(t *testing.T) {
+		root := mustJSON(t, `[{"id": 1}, {"id": 2}]`)
+		items := root.Get(RootArrayKey)
+		assertEqual(t, len(items), 2)
+		assertEqual(t, items[1].Field("id"), "2")
+	})
+
+	for name, in := range map[string]string{
+		"scalar":   `42`,
+		"invalid":  `{"a":`,
+		"trailing": `{"a":1} {"b":2}`,
+		"empty":    ``,
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			if _, err := FromJSON([]byte(in)); err == nil {
+				t.Errorf("FromJSON(%q): expected error", in)
+			}
+		})
 	}
+}
 
-	if !reflect.DeepEqual(actualOutput, testOutput) {
-
-		T.Fail()
-	}
+func TestString(t *testing.T) {
+	root := mustJSON(t, `{"b": 1, "a": "x", "tags": ["t"], "kids": [{"n": 1}, {"n": 2}]}`)
+	assertEqual(t, root.String(),
+		"name: root\nfields: [a b]\narrays: [tags]\nsubs: [kids(2)]\n")
+	assertEqual(t, root.Get("kids")[0].String(),
+		"name: kids\nparent: root\nfields: [n]\narrays: []\nsubs: []\n")
 }
